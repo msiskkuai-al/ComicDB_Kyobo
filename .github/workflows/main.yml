@@ -1,4 +1,4 @@
-name: Kyobo TEST
+name: Kyobo Google Drive TEST
 
 on:
   workflow_dispatch:
@@ -9,6 +9,7 @@ permissions:
 jobs:
   run-kyobo:
     runs-on: ubuntu-24.04
+    timeout-minutes: 150
 
     env:
       TZ: Asia/Seoul
@@ -23,22 +24,82 @@ jobs:
           r-version: 'release'
           use-public-rspm: true
 
-      - name: 필요 라이브러리 설치
+      - name: 시스템 라이브러리 설치
         run: |
           sudo apt-get update
           sudo apt-get install -y libcurl4-openssl-dev libssl-dev libxml2-dev libicu-dev
 
-      - name: 교보문고 TEST 실행
+      - name: R 패키지 설치
         shell: Rscript {0}
         run: |
-          options(kyobo.no_autorun = TRUE)
+          pkgs <- c(
+            "chromote", "xml2", "jsonlite",
+            "writexl", "readxl", "dplyr",
+            "googledrive", "httpuv", "gargle",
+            "openssl", "promises"
+          )
+          install.packages(pkgs)
+          stopifnot(all(vapply(
+            pkgs, requireNamespace, logical(1),
+            quietly = TRUE
+          )))
 
-          source("1_kyobo_top100_integrated_TEST.R",
-                 encoding = "UTF-8")
+      - name: 구글 드라이브 연결 및 교보문고 수집
+        shell: Rscript {0}
+        env:
+          GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
+        run: |
+          library(googledrive)
+          library(gargle)
 
-          DRIVE_LOCAL_PATH <- "result"
-          dir.create(DRIVE_LOCAL_PATH, showWarnings = FALSE)
+          # GitHub 인증 정보 불러오기
+          secret <- Sys.getenv("GOOGLE_DRIVE_TOKEN")
+          Sys.unsetenv("GOOGLE_DRIVE_TOKEN")
 
+          if (!nzchar(secret)) {
+            stop("GitHub Secret이 등록되지 않았습니다.")
+          }
+
+          # 인증 정보 복원
+          token <- unserialize(
+            memDecompress(
+              openssl::base64_decode(secret),
+              "gzip"
+            )
+          )
+
+          # 임시 인증 정보 저장 폴더
+          cache <- tempfile("google_cache_")
+          dir.create(cache, mode = "0700")
+
+          saveRDS(token, file.path(cache, token$hash()))
+
+          options(
+            gargle_oauth_cache = cache,
+            gargle_oauth_client_type = "installed",
+            kyobo.no_autorun = TRUE
+          )
+
+          # 기존 테스트 R 파일 불러오기
+          source(
+            "1_kyobo_top100_integrated_TEST.R",
+            encoding = "UTF-8"
+          )
+
+          # 실제 자료와 분리되었는지 확인
+          stopifnot(
+            isTRUE(TEST_MODE),
+            is.null(DRIVE_LOCAL_PATH),
+            REL$kyobo_rds == "test/kyobo/kyobo_rds",
+            REL$kyobo_raw == "test/kyobo/kyobo_rawdata"
+          )
+
+          # 구글 드라이브 연결 확인
+          drive_connect()
+
+          cat("구글 드라이브 연결 성공\n")
+
+          # 교보문고 수집 실행
           result <- run(CFG)
 
           stopifnot(
@@ -46,10 +107,24 @@ jobs:
             isTRUE(result$drive_ok)
           )
 
-      - name: 수집 결과 저장
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: kyobo-test-result
-          path: result/
-          retention-days: 7
+          # 저장된 RDS를 다시 내려받아 검사
+          stem <- output_stem(CFG, as.Date(result$base_date))
+          remote <- remote_find(
+            REL$kyobo_rds,
+            paste0(stem, ".rds")
+          )
+
+          stopifnot(!is.null(remote))
+
+          check_file <- tempfile(fileext = ".rds")
+          remote_download(remote$id, check_file)
+
+          saved <- read_state(check_file, CFG)
+
+          stopifnot(
+            length(saved$ranking) == 100,
+            ranking_ready(saved$ranking, saved$manifest, CFG),
+            isTRUE(kyobo_panel())
+          )
+
+          cat("구글 드라이브 RDS 재확인 및 패널 갱신 성공\n")
