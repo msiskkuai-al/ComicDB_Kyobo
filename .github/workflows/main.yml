@@ -1,39 +1,7 @@
-name: Kyobo Weekly
-
-# 한국시간 매주 목요일 오전 9시에 한 번 예약합니다.
-# 수동 실행은 check(읽기 전용 연결 점검) 또는 collect(실제 수집 및 이어받기)입니다.
-on:
-  schedule:
-    - cron: '0 9 * * 4'
-      timezone: 'Asia/Seoul'
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: 'check = 드라이브 연결 점검, collect = 실제 수집 및 이어받기'
-        type: choice
-        required: true
-        default: check
-        options:
-          - check
-          - collect
-
-permissions:
-  contents: read
-
-concurrency:
-  group: kyobo-comic-db-drive
-  cancel-in-progress: false
-
-jobs:
-  kyobo:
-    if: github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    env:
       TZ: Asia/Seoul
 
     steps:
-      - name: 저장소의 V2 코드 가져오기
+      - name: 교보문고 수집 코드 가져오기
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
@@ -48,7 +16,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f 1_kyobo_top100_integrated.V2.R || { echo "::error::저장소 맨 위에 V2 R 파일이 없습니다."; exit 1; }
+          test -f 1_kyobo_top100_collecting.R || { echo "::error::저장소 맨 위에 V3 R 파일이 없습니다."; exit 1; }
           chrome="$(command -v google-chrome)"
           "$chrome" --version
           echo "CHROMOTE_CHROME=$chrome" >> "$GITHUB_ENV"
@@ -64,7 +32,7 @@ jobs:
           missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
           if (length(missing)) stop("R 패키지 설치 실패 - ", paste(missing, collapse = ", "))
 
-      - name: 구글 드라이브 인증 및 교보문고 V2 실행
+      - name: 구글 드라이브 연결 및 교보문고 수집
         shell: Rscript {0}
         env:
           GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
@@ -80,7 +48,7 @@ jobs:
 
           options(kyobo.no_autorun = TRUE, googledrive_quiet = TRUE,
                   gargle_oauth_client_type = "installed")
-          source("1_kyobo_top100_integrated.V2.R", encoding = "UTF-8")
+          source("1_kyobo_top100_collecting.R", encoding = "UTF-8")
           stopifnot(identical(BASE_DATE, "auto"), is.null(DRIVE_LOCAL_PATH),
                     identical(REL$kyobo_rds, "kyobo/kyobo_rds"),
                     identical(REL$kyobo_raw, "kyobo/kyobo_rawdata"),
@@ -92,7 +60,7 @@ jobs:
             cat("::add-mask::", DRIVE_FOLDER_ID, "\n", sep = "")
           }
 
-          # GitHub가 매번 새로 제공하는 임시 환경에 V2용 인증 캐시를 복원합니다.
+          # GitHub가 매번 새로 제공하는 임시 환경에 V3용 인증 캐시를 복원합니다.
           library(googledrive)
           library(gargle)
           token <- tryCatch(unserialize(memDecompress(openssl::base64_decode(secret), "gzip")),
@@ -101,7 +69,7 @@ jobs:
           if (!inherits(token, "Gargle2.0") ||
               !identical(tolower(token$email), tolower(trimws(GOOGLE_EMAIL))) ||
               !isTRUE(nzchar(token$credentials$refresh_token, keepNA = TRUE)))
-            stop("V2에 지정한 구글 계정으로 갱신 가능한 토큰을 다시 등록하세요.")
+            stop("V3에 지정한 구글 계정으로 갱신 가능한 토큰을 다시 등록하세요.")
           token$cache_path <- NULL
           cache <- tempfile("kyobo-auth-")
           dir.create(cache, mode = "0700")
@@ -109,7 +77,7 @@ jobs:
           saveRDS(token, file.path(cache, token$hash()))
           rm(token)
           tryCatch(drive_connect(), error = function(e)
-            stop("Drive 인증 실패. 토큰의 유효성, V2 계정과 폴더 권한을 확인하세요."))
+            stop("Drive 인증 실패. 토큰의 유효성, V3 계정과 폴더 권한을 확인하세요."))
 
           # 기존 폴더만 조회합니다. 시험 폴더와 혼동하거나 동명 폴더에 쓰지 않습니다.
           root <- googledrive::drive_get(id = DRIVE_FOLDER_ID)
@@ -139,7 +107,7 @@ jobs:
             quit(save = "no", status = 0)
           }
 
-          # V2의 목요일 순위, RDS 이어받기, 주차별 엑셀과 누적 패널 저장 규칙을 사용합니다.
+          # V3의 목요일 순위, RDS 이어받기, 주차별 엑셀과 누적 패널 저장 규칙을 사용합니다.
           result <- run(CFG)
           if (!isTRUE(result$drive_ok)) stop("Drive 저장 실패. 해당 주차의 파일을 확인하세요.")
           if (!isTRUE(result$status %in% c("DONE", "COMPLETE", "EXCEL_ONLY")))
@@ -158,11 +126,16 @@ jobs:
           panel_path <- pull(REL$kyobo_raw, panel_name)
           if (is.null(panel_path)) stop("누적 패널이 없습니다.")
           panel <- read_sheet(panel_path, "panel")
-          if (sum(as.character(panel$base_date) == day, na.rm = TRUE) != CFG$top_n)
-            stop("누적 패널에서 해당 목요일 100행을 확인할 수 없습니다.")
+          if (!all(c("base_date", "rank") %in% names(panel)))
+            stop("누적 패널에서 기준일 또는 순위 열을 찾을 수 없습니다.")
+          ranks <- as.numeric(panel$rank[which(as.character(panel$base_date) == day)])
+          if (length(ranks) != CFG$top_n || anyNA(ranks) || anyDuplicated(ranks) ||
+              !setequal(ranks, seq_len(CFG$top_n)))
+            stop("누적 패널에서 해당 목요일 1~100위를 확인할 수 없습니다.")
           ok <- sum(vapply(saved$details, function(d) identical(d$detail_status, "ok"), logical(1)))
-          if (ok < CFG$top_n) cat("::warning::일부 상품의 상세정보가 불완전합니다. quality 시트를 확인하세요.\n")
+          if (ok < CFG$top_n) cat("::warning::일부 상품의 상세정보가 불완전합니다. 날짜별 엑셀의 data 시트에서 detail_status 열을 확인하세요.\n")
           msg <- sprintf("교보문고 %s | 순위 100건 | 상세 정상 %d건 | 드라이브 RDS, 주차 엑셀, 누적 패널 확인 완료", day, ok)
           cat(msg, "\n")
           if (nzchar(Sys.getenv("GITHUB_STEP_SUMMARY")))
             writeLines(msg, Sys.getenv("GITHUB_STEP_SUMMARY"))
+
