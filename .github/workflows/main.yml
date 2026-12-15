@@ -1,3 +1,35 @@
+name: Kyobo Weekly
+
+# 한국시간 매주 목요일 오전 9시에 한 번 예약합니다.
+# 수동 실행은 check(읽기 전용 연결 점검) 또는 collect(실제 수집 및 이어받기)입니다.
+on:
+  schedule:
+    - cron: '0 9 * * 4'
+      timezone: 'Asia/Seoul'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check = 드라이브 연결 점검, collect = 실제 수집 및 이어받기'
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - collect
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kyobo-comic-db-drive
+  cancel-in-progress: false
+
+jobs:
+  kyobo:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
       TZ: Asia/Seoul
 
     steps:
@@ -93,49 +125,3 @@
           parent <- folder(DRIVE_FOLDER_ID, "kyobo")
           DRV$folders[[REL$kyobo_rds]] <- folder(parent, "kyobo_rds", TRUE)
           DRV$folders[[REL$kyobo_raw]] <- folder(parent, "kyobo_rawdata", TRUE)
-
-          # 이미 있는 패널이 열리지 않을 경우 새 패널로 덮어쓰지 않습니다.
-          panel_name <- "kyobo_top100_panel.xlsx"
-          panel_path <- pull(REL$kyobo_raw, panel_name)
-          if (!is.null(panel_path)) {
-            old <- read_sheet(panel_path, "panel")
-            if (!"base_date" %in% names(old)) stop("기존 패널에 base_date 열이 없습니다.")
-          }
-          cat("Comic_DB/kyobo 연결 및 두 폴더의 파일 추가 권한 확인 완료\n")
-          if (mode == "check") {
-            cat("연결 점검 완료. 수집하거나 드라이브 파일을 변경하지 않았습니다.\n")
-            quit(save = "no", status = 0)
-          }
-
-          # V3의 목요일 순위, RDS 이어받기, 주차별 엑셀과 누적 패널 저장 규칙을 사용합니다.
-          result <- run(CFG)
-          if (!isTRUE(result$drive_ok)) stop("Drive 저장 실패. 해당 주차의 파일을 확인하세요.")
-          if (!isTRUE(result$status %in% c("DONE", "COMPLETE", "EXCEL_ONLY")))
-            stop("수집 미완료 - ", result$status, ". 순위 미확보 시 목요일 안에 collect로 재실행하세요.")
-
-          # Drive에서 대상 주차의 결과를 다시 확인합니다. 패널 갱신 누락도 실패로 표시합니다.
-          day <- result$base_date
-          stem <- output_stem(CFG, as.Date(day))
-          rds <- pull(REL$kyobo_rds, paste0(stem, ".rds"))
-          if (is.null(rds)) stop("해당 주차의 RDS가 없습니다.")
-          saved <- read_state(rds, CFG)
-          if (!identical(saved$manifest$base_date, day) ||
-              !ranking_ready(saved$ranking, saved$manifest, CFG))
-            stop("RDS의 순위 또는 기준일 검증 실패")
-          if (!excel_complete(paste0(stem, ".xlsx"), CFG)) stop("주차별 엑셀 검증 실패")
-          panel_path <- pull(REL$kyobo_raw, panel_name)
-          if (is.null(panel_path)) stop("누적 패널이 없습니다.")
-          panel <- read_sheet(panel_path, "panel")
-          if (!all(c("base_date", "rank") %in% names(panel)))
-            stop("누적 패널에서 기준일 또는 순위 열을 찾을 수 없습니다.")
-          ranks <- as.numeric(panel$rank[which(as.character(panel$base_date) == day)])
-          if (length(ranks) != CFG$top_n || anyNA(ranks) || anyDuplicated(ranks) ||
-              !setequal(ranks, seq_len(CFG$top_n)))
-            stop("누적 패널에서 해당 목요일 1~100위를 확인할 수 없습니다.")
-          ok <- sum(vapply(saved$details, function(d) identical(d$detail_status, "ok"), logical(1)))
-          if (ok < CFG$top_n) cat("::warning::일부 상품의 상세정보가 불완전합니다. 날짜별 엑셀의 data 시트에서 detail_status 열을 확인하세요.\n")
-          msg <- sprintf("교보문고 %s | 순위 100건 | 상세 정상 %d건 | 드라이브 RDS, 주차 엑셀, 누적 패널 확인 완료", day, ok)
-          cat(msg, "\n")
-          if (nzchar(Sys.getenv("GITHUB_STEP_SUMMARY")))
-            writeLines(msg, Sys.getenv("GITHUB_STEP_SUMMARY"))
-
