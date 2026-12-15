@@ -1,130 +1,168 @@
-name: Kyobo Google Drive TEST
+name: Kyobo Weekly
 
+# 한국시간 매주 목요일 오전 9시에 한 번 예약합니다.
+# 수동 실행은 check(읽기 전용 연결 점검) 또는 collect(실제 수집 및 이어받기)입니다.
 on:
+  schedule:
+    - cron: '0 9 * * 4'
+      timezone: 'Asia/Seoul'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check = 드라이브 연결 점검, collect = 실제 수집 및 이어받기'
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - collect
 
 permissions:
   contents: read
 
+concurrency:
+  group: kyobo-comic-db-drive
+  cancel-in-progress: false
+
 jobs:
-  run-kyobo:
+  kyobo:
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     timeout-minutes: 150
-
     env:
       TZ: Asia/Seoul
 
     steps:
-      - name: 저장소 코드 가져오기
-        uses: actions/checkout@v6
+      - name: 저장소의 V2 코드 가져오기
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: R 설치
-        uses: r-lib/actions/setup-r@v2
+        uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
         with:
-          r-version: 'release'
+          r-version: '4.5.3'
           use-public-rspm: true
 
-      - name: 시스템 라이브러리 설치
+      - name: 파일과 Chrome 확인 및 시스템 라이브러리 설치
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev libssl-dev libxml2-dev libicu-dev
+          set -euo pipefail
+          test -f 1_kyobo_top100_integrated.V2.R || { echo "::error::저장소 맨 위에 V2 R 파일이 없습니다."; exit 1; }
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version
+          echo "CHROMOTE_CHROME=$chrome" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev libxml2-dev libicu-dev
 
       - name: R 패키지 설치
         shell: Rscript {0}
         run: |
-          pkgs <- c(
-            "chromote", "xml2", "jsonlite",
-            "writexl", "readxl", "dplyr",
-            "googledrive", "httpuv", "gargle",
-            "openssl", "promises"
-          )
-          install.packages(pkgs)
-          stopifnot(all(vapply(
-            pkgs, requireNamespace, logical(1),
-            quietly = TRUE
-          )))
+          pkgs <- c("chromote", "xml2", "jsonlite", "writexl", "readxl", "dplyr",
+                    "googledrive", "httpuv", "gargle", "openssl", "promises")
+          install.packages(pkgs, Ncpus = 2L)
+          missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+          if (length(missing)) stop("R 패키지 설치 실패 - ", paste(missing, collapse = ", "))
 
-      - name: 구글 드라이브 연결 및 교보문고 수집
+      - name: 구글 드라이브 인증 및 교보문고 V2 실행
         shell: Rscript {0}
         env:
           GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
+          MANUAL_MODE: ${{ inputs.mode }}
         run: |
-          library(googledrive)
-          library(gargle)
-
-          # GitHub 인증 정보 불러오기
+          # 이전에 안내한 RStudio 방식으로 만든 저장소 Secret만 사용합니다.
           secret <- Sys.getenv("GOOGLE_DRIVE_TOKEN")
           Sys.unsetenv("GOOGLE_DRIVE_TOKEN")
+          if (!nzchar(secret)) stop("Settings에서 GOOGLE_DRIVE_TOKEN을 먼저 등록하세요.")
+          scheduled <- identical(Sys.getenv("GITHUB_EVENT_NAME"), "schedule")
+          mode <- if (scheduled) "collect" else Sys.getenv("MANUAL_MODE")
+          stopifnot(mode %in% c("check", "collect"))
 
-          if (!nzchar(secret)) {
-            stop("GitHub Secret이 등록되지 않았습니다.")
+          options(kyobo.no_autorun = TRUE, googledrive_quiet = TRUE,
+                  gargle_oauth_client_type = "installed")
+          source("1_kyobo_top100_integrated.V2.R", encoding = "UTF-8")
+          stopifnot(identical(BASE_DATE, "auto"), is.null(DRIVE_LOCAL_PATH),
+                    identical(REL$kyobo_rds, "kyobo/kyobo_rds"),
+                    identical(REL$kyobo_raw, "kyobo/kyobo_rawdata"),
+                    CFG$top_n == 100, isTRUE(CFG$verify_all_pages), isTRUE(CFG$collect_details))
+          if (scheduled && wday_num(kst_today()) != 4L)
+            stop("한국시간 목요일이 지나 예약 수집을 중단합니다.")
+          if (identical(Sys.getenv("GITHUB_ACTIONS"), "true")) {
+            cat("::add-mask::", GOOGLE_EMAIL, "\n", sep = "")
+            cat("::add-mask::", DRIVE_FOLDER_ID, "\n", sep = "")
           }
 
-          # 인증 정보 복원
-          token <- unserialize(
-            memDecompress(
-              openssl::base64_decode(secret),
-              "gzip"
-            )
-          )
-
-          # 임시 인증 정보 저장 폴더
-          cache <- tempfile("google_cache_")
+          # GitHub가 매번 새로 제공하는 임시 환경에 V2용 인증 캐시를 복원합니다.
+          library(googledrive)
+          library(gargle)
+          token <- tryCatch(unserialize(memDecompress(openssl::base64_decode(secret), "gzip")),
+                            error = function(e) stop("GOOGLE_DRIVE_TOKEN의 형식을 확인하세요."))
+          rm(secret)
+          if (!inherits(token, "Gargle2.0") ||
+              !identical(tolower(token$email), tolower(trimws(GOOGLE_EMAIL))) ||
+              !isTRUE(nzchar(token$credentials$refresh_token, keepNA = TRUE)))
+            stop("V2에 지정한 구글 계정으로 갱신 가능한 토큰을 다시 등록하세요.")
+          token$cache_path <- NULL
+          cache <- tempfile("kyobo-auth-")
           dir.create(cache, mode = "0700")
-
+          options(gargle_oauth_cache = cache)
           saveRDS(token, file.path(cache, token$hash()))
+          rm(token)
+          tryCatch(drive_connect(), error = function(e)
+            stop("Drive 인증 실패. 토큰의 유효성, V2 계정과 폴더 권한을 확인하세요."))
 
-          options(
-            gargle_oauth_cache = cache,
-            gargle_oauth_client_type = "installed",
-            kyobo.no_autorun = TRUE
-          )
+          # 기존 폴더만 조회합니다. 시험 폴더와 혼동하거나 동명 폴더에 쓰지 않습니다.
+          root <- googledrive::drive_get(id = DRIVE_FOLDER_ID)
+          stopifnot(nrow(root) == 1L, root$name[[1L]] == "Comic_DB")
+          folder <- function(parent, name, writable = FALSE) {
+            items <- googledrive::drive_ls(googledrive::as_id(parent), type = "folder")
+            i <- which(items$name == name)
+            if (length(i) != 1L) stop("폴더가 없거나 이름이 중복됩니다 - ", name)
+            if (writable && !isTRUE(items$drive_resource[[i]]$capabilities$canAddChildren))
+              stop("드라이브에서 파일을 추가할 권한이 없습니다 - ", name)
+            as.character(items$id[i])
+          }
+          parent <- folder(DRIVE_FOLDER_ID, "kyobo")
+          DRV$folders[[REL$kyobo_rds]] <- folder(parent, "kyobo_rds", TRUE)
+          DRV$folders[[REL$kyobo_raw]] <- folder(parent, "kyobo_rawdata", TRUE)
 
-          # 기존 테스트 R 파일 불러오기
-          source(
-            "1_kyobo_top100_integrated_TEST.R",
-            encoding = "UTF-8"
-          )
+          # 이미 있는 패널이 열리지 않을 경우 새 패널로 덮어쓰지 않습니다.
+          panel_name <- "kyobo_top100_panel.xlsx"
+          panel_path <- pull(REL$kyobo_raw, panel_name)
+          if (!is.null(panel_path)) {
+            old <- read_sheet(panel_path, "panel")
+            if (!"base_date" %in% names(old)) stop("기존 패널에 base_date 열이 없습니다.")
+          }
+          cat("Comic_DB/kyobo 연결 및 두 폴더의 파일 추가 권한 확인 완료\n")
+          if (mode == "check") {
+            cat("연결 점검 완료. 수집하거나 드라이브 파일을 변경하지 않았습니다.\n")
+            quit(save = "no", status = 0)
+          }
 
-          # 실제 자료와 분리되었는지 확인
-          stopifnot(
-            isTRUE(TEST_MODE),
-            is.null(DRIVE_LOCAL_PATH),
-            REL$kyobo_rds == "test/kyobo/kyobo_rds",
-            REL$kyobo_raw == "test/kyobo/kyobo_rawdata"
-          )
-
-          # 구글 드라이브 연결 확인
-          drive_connect()
-
-          cat("구글 드라이브 연결 성공\n")
-
-          # 교보문고 수집 실행
+          # V2의 목요일 순위, RDS 이어받기, 주차별 엑셀과 누적 패널 저장 규칙을 사용합니다.
           result <- run(CFG)
+          if (!isTRUE(result$drive_ok)) stop("Drive 저장 실패. 해당 주차의 파일을 확인하세요.")
+          if (!isTRUE(result$status %in% c("DONE", "COMPLETE", "EXCEL_ONLY")))
+            stop("수집 미완료 - ", result$status, ". 순위 미확보 시 목요일 안에 collect로 재실행하세요.")
 
-          stopifnot(
-            result$status %in% c("COMPLETE", "DONE", "EXCEL_ONLY"),
-            isTRUE(result$drive_ok)
-          )
-
-          # 저장된 RDS를 다시 내려받아 검사
-          stem <- output_stem(CFG, as.Date(result$base_date))
-          remote <- remote_find(
-            REL$kyobo_rds,
-            paste0(stem, ".rds")
-          )
-
-          stopifnot(!is.null(remote))
-
-          check_file <- tempfile(fileext = ".rds")
-          remote_download(remote$id, check_file)
-
-          saved <- read_state(check_file, CFG)
-
-          stopifnot(
-            length(saved$ranking) == 100,
-            ranking_ready(saved$ranking, saved$manifest, CFG),
-            isTRUE(kyobo_panel())
-          )
-
-          cat("구글 드라이브 RDS 재확인 및 패널 갱신 성공\n")
+          # Drive에서 대상 주차의 결과를 다시 확인합니다. 패널 갱신 누락도 실패로 표시합니다.
+          day <- result$base_date
+          stem <- output_stem(CFG, as.Date(day))
+          rds <- pull(REL$kyobo_rds, paste0(stem, ".rds"))
+          if (is.null(rds)) stop("해당 주차의 RDS가 없습니다.")
+          saved <- read_state(rds, CFG)
+          if (!identical(saved$manifest$base_date, day) ||
+              !ranking_ready(saved$ranking, saved$manifest, CFG))
+            stop("RDS의 순위 또는 기준일 검증 실패")
+          if (!excel_complete(paste0(stem, ".xlsx"), CFG)) stop("주차별 엑셀 검증 실패")
+          panel_path <- pull(REL$kyobo_raw, panel_name)
+          if (is.null(panel_path)) stop("누적 패널이 없습니다.")
+          panel <- read_sheet(panel_path, "panel")
+          if (sum(as.character(panel$base_date) == day, na.rm = TRUE) != CFG$top_n)
+            stop("누적 패널에서 해당 목요일 100행을 확인할 수 없습니다.")
+          ok <- sum(vapply(saved$details, function(d) identical(d$detail_status, "ok"), logical(1)))
+          if (ok < CFG$top_n) cat("::warning::일부 상품의 상세정보가 불완전합니다. quality 시트를 확인하세요.\n")
+          msg <- sprintf("교보문고 %s | 순위 100건 | 상세 정상 %d건 | 드라이브 RDS, 주차 엑셀, 누적 패널 확인 완료", day, ok)
+          cat(msg, "\n")
+          if (nzchar(Sys.getenv("GITHUB_STEP_SUMMARY")))
+            writeLines(msg, Sys.getenv("GITHUB_STEP_SUMMARY"))
