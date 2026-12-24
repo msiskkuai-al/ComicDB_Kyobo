@@ -30,7 +30,7 @@ if ("chromote" %in% have && utils::packageVersion("chromote") < "0.4.0")
   new <- c(new, "chromote")   # 오래된 chromote는 최신 크롬(화면 없는 모드)과 맞지 않아 새로 설치
 if (length(new)) install.packages(unique(new))
 
-VERSION <- "2026.12.15.1-R"   # 파이썬판 2026.11.26.1 을 옮긴 R판 (구글 드라이브·목요일 기준일판, 엑셀은 data 시트만)
+VERSION <- "2026.12.24.1-R"   # 파이썬판 2026.11.26.1 을 옮긴 R판 (구글 드라이브·목요일 기준일판, 엑셀은 data 시트만)
 
 # 1. 설정 ------------------------------------------------------
 # ★ 구글 드라이브 (1·2·3번 코드 모두 같게)
@@ -273,6 +273,8 @@ is_pending <- function(rel, name) isTRUE(read_sync(rel, name)$pending)   # 드�
 
 remote_find <- function(rel, name) {
   x <- remote_ls(rel); x <- x[x$name == name & !x$folder, , drop = FALSE]
+  if (nrow(x) > 1 && isTRUE(getOption("kyobo.strict_drive")))
+    stop("같은 이름의 드라이브 파일이 여러 개입니다. 덮어쓰지 않습니다 - ", name)
   if (nrow(x) > 1) {
     cat(sprintf("※ 드라이브 %s 에 같은 이름 파일이 %d개 있습니다 → 가장 최근 것을 씁니다: %s\n", rel, nrow(x), name))
     x <- x[order(x$modified, decreasing = TRUE), , drop = FALSE]
@@ -297,7 +299,11 @@ pull <- function(rel, name) {
     cat(sprintf("※ 드라이브의 %s 가 다른 곳에서 더 새로 저장되어 그것을 씁니다. 못 올렸던 내 사본은 %s 로 남겨 둡니다.\n", name, bk))
   }
   if (is.null(remote)) return(NULL)
+  if (isTRUE(getOption("kyobo.strict_drive")) && (length(remote$md5) != 1L || is.na(remote$md5)))
+    stop("원격 파일 체크섬이 없습니다 - ", name)
   if (!(file.exists(lp) && identical(md5_of(lp), remote$md5))) remote_download(remote$id, lp)
+  if (isTRUE(getOption("kyobo.strict_drive")) && !identical(md5_of(lp), remote$md5))
+    stop("다운로드 검증 실패 - ", name)
   write_sync(rel, name, list(id = remote$id, remote_md5 = remote$md5, pending = FALSE))
   lp
 }
@@ -434,7 +440,7 @@ update_panel <- function(rel, weekly_re, panel_name, week_col, week_of_name, pre
   lp <- local_file(rel, panel_name); dir.create(dirname(lp), recursive = TRUE, showWarnings = FALSE)
   w <- tryCatch({ writexl::write_xlsx(list(panel = panel, summary = summarize(panel)), lp); TRUE },
                 error = function(e) { cat("※ 누적 패널 파일을 쓰지 못했습니다:", conditionMessage(e), "\n"); FALSE })
-  ok <- w && push(rel, panel_name)
+  ok <- w && push(rel, panel_name, guard = TRUE)
   cat(sprintf("[누적 패널] %s: %s 반영 → 총 %d주차 %d행%s\n", panel_name, paste(sort(added), collapse = ", "),
               length(unique(panel[[week_col]])), nrow(panel), if (ok) "" else "  (저장 실패 → 다음 실행 때 다시 갱신)"))
   invisible(ok)
@@ -1739,7 +1745,21 @@ kyobo_panel <- function() update_panel(
       stringsAsFactors = FALSE)))
   })
 
+kyobo_log <- function(...) {
+  cat("[", kst_now(), " KST] ", paste0(...), "\n", sep = "")
+  flush(stdout())
+}
+
+# 검증 전의 100건은 복구 가능한 사본이다. 재검증을 통과해야 상세 수집과 패널 반영을 허용한다.
+rank_signature <- function(rows) {
+  unname(vapply(rows, function(r) paste(py_str(r[["rank"]]), r[["product_id"]], r[["ranking_date"]]), ""))
+}
+
 run <- function(config = CFG, page_factory = chromote_page) {
+  stage <- config$stage %||% "all"
+  stopifnot(stage %in% c("all", "snapshot", "verify", "detail"))
+  ranks_only <- stage %in% c("snapshot", "verify")
+  if (stage != "all" && !isTRUE(config$verify_all_pages)) stop("분리 실행에는 순위 재확인이 필요합니다.")
   if (!is.numeric(config$top_n) || !(config$top_n >= 1 && config$top_n <= 100) || config$per_page != 20)
     stop("현재 검증 범위는 만화 일간 1~100위, 페이지당20권입니다.")
   if (config$delay_seconds < 1.5 || config$attempts < 1)
@@ -1751,14 +1771,14 @@ run <- function(config = CFG, page_factory = chromote_page) {
   rds_local <- local_file(REL$kyobo_rds, rds_name); xlsx_local <- local_file(REL$kyobo_raw, xlsx_name)
   out <- file.path(LOCAL_DIR, "kyobo", "work", stem)              # 목록·상품 원문(raw)은 내 컴퓨터에만 보관
   check_old_base(bd)
-  drive_connect()
+  if (!isTRUE(config$drive_connected)) drive_connect()
   flush_pending(c(REL$kyobo_rds, REL$kyobo_raw))                  # 지난번에 못 올린 사본이 있으면 먼저 올림
   cat(sprintf("교보문고 만화 Top%d | 기준일 %s(%s) | 오늘 %s(%s) 한국시간\n", as.integer(config$top_n),
               format(base), wday_ko(base), format(kst_today()), wday_ko(kst_today())))
   next_hint <- if (bd$auto) sprintf(" 다음 주차는 %s(목)에 시작합니다.", format(base + 7)) else " BASE_DATE를 \"auto\"로 되돌려 두세요."
   result <- list(status = NA_character_, base_date = format(base), data = NULL, manifest = NULL, xlsx = NULL)
   finish <- function(status) {
-    kyobo_panel()                       # 주차 엑셀을 누적 패널에 반영 (전에 패널만 실패했으면 복구)
+    if (!ranks_only && status %in% c("COMPLETE", "DONE", "EXCEL_ONLY")) kyobo_panel()
     result$drive_ok <- drive_report()
     result$status <- status
     invisible(result)
@@ -1772,6 +1792,8 @@ run <- function(config = CFG, page_factory = chromote_page) {
   # (2) 드라이브에서 이 기준일의 진행 상태(RDS)를 읽음
   rp <- pull(REL$kyobo_rds, rds_name)
   saved <- if (!is.null(rp)) read_state(rp, config) else NULL
+  if (!is.null(saved) && !identical(saved$manifest$base_date, format(base)))
+    stop("기존 RDS의 목요일이 다릅니다. 덮어쓰지 않습니다.")
   ranking <- saved$ranking %||% list(); details <- saved$details %||% EMPTY_DICT; errors <- saved$errors %||% list()
   tries <- saved$detail_tries %||% list(); previous <- saved$previous_partial %||% list()
   manifest <- saved$manifest %||% list(version = VERSION, started_at = now_kst(), ranking_recheck = "NOT_DONE",
@@ -1786,8 +1808,15 @@ run <- function(config = CFG, page_factory = chromote_page) {
     dir.create(dirname(rds_local), recursive = TRUE, showWarnings = FALSE)
     tmp <- paste0(rds_local, ".tmp")
     saveRDS(state, tmp)
-    if (!safe_replace(tmp, rds_local)) warning("진행 상태 RDS 저장 실패: ", rds_local, call. = FALSE)
-    if (sync) push(REL$kyobo_rds, rds_name, guard = TRUE) else TRUE
+    if (!safe_replace(tmp, rds_local)) stop("임시 RDS를 교체할 수 없습니다.", call. = FALSE)
+    if (sync) {
+      n <- length(ranking)
+      kyobo_log("RDS 저장 시작 | 순위 ", n, " | 재검증 ", manifest$ranking_recheck, " | 상세 ", length(details))
+      if (!isTRUE(push(REL$kyobo_rds, rds_name, guard = TRUE)))
+        stop("드라이브 RDS 동기화 실패. 마지막 저장본을 보존합니다.", call. = FALSE)
+      kyobo_log("RDS 저장 완료 | ", rds_name, " | 순위 ", n, " | 재검증 ", manifest$ranking_recheck)
+    }
+    invisible(TRUE)
   }
   complete_now <- function() ranking_ready(ranking, manifest, config) && details_left(ranking, details, tries, config) == 0
   write_excel <- function() {                           # 다 받았을 때만: 주차 엑셀 → 드라이브
@@ -1797,14 +1826,16 @@ run <- function(config = CFG, page_factory = chromote_page) {
     if (is.null(res)) { DRV$failed <- unique(c(DRV$failed, file.path(REL$kyobo_raw, xlsx_name))); return(NULL) }
     manifest <<- res$manifest
     checkpoint(sync = TRUE)
-    ok <- push(REL$kyobo_raw, xlsx_name)
+    ok <- push(REL$kyobo_raw, xlsx_name, guard = TRUE)
     cat(sprintf("엑셀: %s/%s%s\n", REL$kyobo_raw, xlsx_name,
                 if (DRV$off) "" else if (ok) " (구글 드라이브에 저장)" else paste0("  → 드라이브 저장 실패, 내 컴퓨터 사본: ", xlsx_local)))
     res
   }
 
   # (3) 완성된 RDS만 있고 엑셀이 없으면 → 엑셀만 다시 만듦
-  if (!is.null(saved) && complete_now()) {
+  if (stage != "all" && !is.null(saved) && identical(manifest$ranking_recheck, "SKIPPED"))
+    stop("재검증 생략본은 자동으로 확정하지 않습니다.")
+  if (!ranks_only && !is.null(saved) && complete_now()) {
     cat("진행 상태(RDS)는 완성되어 있는데 엑셀이 없어 엑셀만 다시 만듭니다.\n")
     res <- write_excel()
     result$data <- res$data; result$manifest <- manifest; result$xlsx <- res$xlsx
@@ -1823,6 +1854,18 @@ run <- function(config = CFG, page_factory = chromote_page) {
   # (5) 순위(목록)는 기준일(목) 당일에만 받음
   live <- function() live_ok(base)
   rank_ok <- ranking_ready(ranking, manifest, config)
+  if (rank_ok && ranks_only) {
+    kyobo_log("검증 완료된 기존 순위를 유지합니다.")
+    return(finish("RANK_READY"))
+  }
+  if (!rank_ok && stage == "detail") stop("순위 미확정. 상세 수집을 중지합니다.")
+  pending <- !rank_ok && identical(manifest$ranking_recheck, "NOT_DONE") &&
+    isTRUE(validate_snapshot(ranking, config$top_n)$complete)
+  if (stage == "verify" && !pending) stop("재검증할 100건의 RDS가 없습니다.")
+  if (pending && stage == "snapshot") {
+    kyobo_log("미검증 100건을 보존하고 재검증 단계로 넘깁니다.")
+    return(finish("SNAPSHOT"))
+  }
   if (!rank_ok && !live()) {
     if (is.null(saved)) cat(sprintf(paste0("기준일 %s의 교보문고 순위가 없습니다. 순위는 기준일(목) 당일에만 받으므로 이 주차는 새로 받을 수 없습니다.\n",
                                            "  → 다음 목요일에 실행하세요.\n"), format(base)))
@@ -1834,11 +1877,13 @@ run <- function(config = CFG, page_factory = chromote_page) {
     if (rank_ok) cat("저장된 순위 기준일 유지:", manifest[["ranking_date"]] %||% "None", "| 기준일:", format(base),
                      "| 남은 상세정보만 이어받습니다.\n")
   }
-  if (!rank_ok && length(ranking)) {
+  if (!rank_ok && !pending && length(ranking)) {
     # 미완성 목록은 다른 시점 것과 이어붙이지 않고, 오늘(목) 목록을 새로 받습니다 (이전 것은 RDS에 보관)
     previous[[length(previous) + 1]] <- list(saved_at = now_kst(), ranking = ranking, details = details, manifest = manifest)
     ranking <- list(); details <- EMPTY_DICT; tries <- list()
     manifest$ranking_recheck <- "NOT_DONE"
+    manifest$ranking_frozen_at <- NULL
+    manifest$ranking_status <- "PARTIAL"
     manifest$ranking_restarted_at <- now_kst()
     cat("저장된 순위(목록)가 미완성이어서 오늘 순위를 처음부터 다시 받습니다 (이전 것은 RDS에 보관).\n")
   }
@@ -1853,15 +1898,17 @@ run <- function(config = CFG, page_factory = chromote_page) {
   page <- NULL; since_sync <- 0
   outcome <- tryCatch({
     tryCatch({
+      kyobo_log("브라우저 시작 | ", stage)
       page <- page_factory(config)
       if (!length(ranking)) {
+        manifest$ranking_status <- "PARTIAL"
+        manifest$ranking_recheck <- "NOT_DONE"
         manifest$scrape_date <- today_kst()              # 순위를 긁기 시작한 날 (= 기준일)
-        original_pages <- list()
         for (n in seq_len(ceiling(config$top_n / config$per_page))) {
           if (!live()) stop(py_error("DayOver", "기준일(목) 자정이 지나 순위를 더 받을 수 없습니다."))
+          kyobo_log("목록 ", n, "페이지 요청")
           batch <- load_ranking_page(page, n, config, out)
-          sorted <- batch[order(vapply(batch, function(r) as.numeric(r[["rank"]]), 0))]
-          original_pages[[n]] <- vapply(sorted, function(r) paste(py_str(r[["rank"]]), r[["product_id"]], r[["ranking_date"]]), "")
+          if (!live()) stop(py_error("DayOver", "목요일 자정 이후 응답을 사용하지 않습니다."))
           if (length(ranking) && !identical(batch[[1]][["ranking_date"]], ranking[[1]][["ranking_date"]]))
             stop(py_error("ValueError", "수집 중 순위 기준일이 변경되었습니다."))
           prior <- vapply(ranking, function(r) r[["product_id"]], "")
@@ -1869,33 +1916,48 @@ run <- function(config = CFG, page_factory = chromote_page) {
             stop(py_error("ValueError", "페이지 간 상품 ID 중복. 반복 페이지/순위 변경 가능성"))
           ranking <- c(ranking, Filter(function(r) r[["rank"]] <= config$top_n, batch))
           manifest$ranking_date <- batch[[1]][["ranking_date"]]
-          checkpoint()
+          checkpoint(sync = TRUE)
           cat(sprintf("목록 %d페이지: %d/%d권, 기준일 %s\n", n, length(ranking), as.integer(config$top_n), manifest$ranking_date))
           Sys.sleep(config$delay_seconds)
         }
-        if (!isTRUE(validate_snapshot(ranking, config$top_n)$complete)) stop(py_error("ValueError", "전체 순위 검증 실패"))
-        if (isTRUE(config$verify_all_pages)) {
-          for (n in seq_along(original_pages)) {
-            if (!live()) stop(py_error("DayOver", "기준일(목) 자정이 지나 순위를 더 받을 수 없습니다."))
-            after <- load_ranking_page(page, n, config, out, phase = "recheck")
-            after <- after[order(vapply(after, function(r) as.numeric(r[["rank"]]), 0))]
-            sig <- vapply(after, function(r) paste(py_str(r[["rank"]]), r[["product_id"]], r[["ranking_date"]]), "")
-            if (!identical(sig, original_pages[[n]]))
-              stop(py_error("ValueError", sprintf("%d페이지 재확인 결과가 달라졌습니다. 이번 순위는 PARTIAL로 저장합니다.", n)))
-            Sys.sleep(config$delay_seconds)
-          }
-          manifest$ranking_recheck <- "PASS"
-        } else {
-          manifest$ranking_recheck <- "SKIPPED"
-        }
-        manifest$ranking_frozen_at <- now_kst()
-        checkpoint(sync = TRUE)                          # 순위 확보 → 드라이브에 바로 저장
       }
-      if (isTRUE(config$collect_details)) {
+      if (!rank_ok) {
+        if (!isTRUE(validate_snapshot(ranking, config$top_n)$complete)) stop(py_error("ValueError", "전체 순위 검증 실패"))
+        kyobo_log("최초 순위 1~", config$top_n, "위와 상품 ID, 순위 기준일 검사 통과")
+        if (stage != "snapshot") {
+          if (isTRUE(config$verify_all_pages)) {
+            # Actions의 verify 단계는 새 R 세션과 새 브라우저에서 드라이브 사본과 대조한다.
+            for (n in seq_len(ceiling(config$top_n/config$per_page))) {
+              if (!live()) stop(py_error("DayOver", "기준일(목) 자정이 지나 순위를 더 받을 수 없습니다."))
+              kyobo_log("재검증 ", n, "페이지 시작")
+              after <- load_ranking_page(page, n, config, out, phase = "recheck")
+              if (!live()) stop(py_error("DayOver", "목요일 자정 이후 응답을 사용하지 않습니다."))
+              before <- Filter(function(r) ceiling(r[["rank"]]/config$per_page) == n, ranking)
+              by_rank <- function(x) x[order(vapply(x, function(r) as.numeric(r[["rank"]]), 0))]
+              if (!identical(rank_signature(by_rank(after)), rank_signature(by_rank(before)))) {
+                manifest$ranking_recheck <- "MISMATCH"
+                manifest$ranking_status <- "PARTIAL"
+                checkpoint(sync = TRUE)
+                stop(py_error("ValueError", sprintf("%d페이지 순위 변경. 최초 자료를 미확정으로 보존했습니다.", n)))
+              }
+              kyobo_log("재검증 ", n, "페이지 일치")
+              Sys.sleep(config$delay_seconds)
+            }
+            manifest$ranking_recheck <- "PASS"
+            manifest$ranking_status <- "COMPLETE"
+          } else {
+            manifest$ranking_recheck <- "SKIPPED"
+          }
+          manifest$ranking_frozen_at <- now_kst()
+          checkpoint(sync = TRUE)
+        }
+      }
+      if (!ranks_only && isTRUE(config$collect_details)) {
         for (i in seq_along(ranking)) {
           r <- ranking[[i]]; pid <- r[["product_id"]]
           if (detail_done(details[[pid]], tries[[pid]], config)) next
           tryCatch({
+            kyobo_log("상세 ", i, "/", length(ranking), " 시작")
             rec <- load_book(page, pid, config, out)
             details[[pid]] <- rec
             tries[[pid]] <- (tries[[pid]] %||% 0) + 1
@@ -1911,17 +1973,21 @@ run <- function(config = CFG, page_factory = chromote_page) {
             add_error("detail", pid, e)
             stop(e)
           }, finally = checkpoint())
-          cat(sprintf("상세 %d/%d [%s] %s\n", i, length(ranking), details[[pid]][["detail_status"]], r[["title"]] %||% pid))
+          kyobo_log("상세 ", i, "/", length(ranking), " [", details[[pid]][["detail_status"]], "] 완료")
           since_sync <- since_sync + 1
           if (since_sync >= config$drive_sync_every) { checkpoint(sync = TRUE); since_sync <- 0 }
           Sys.sleep(config$delay_seconds)
         }
-      } else {
+      } else if (!ranks_only) {
         for (r in ranking) if (is.null(details[[r[["product_id"]]]]))
           details[[r[["product_id"]]]] <- list(product_id = r[["product_id"]], detail_status = "skipped")
       }
     }, finally = {
-      if (!is.null(page)) tryCatch(page$close(), error = function(e) add_error("browser_close", "", e))
+      if (!is.null(page)) {
+        kyobo_log("브라우저 종료 시작 | ", stage)
+        tryCatch(page$close(), error = function(e) add_error("browser_close", "", e))
+        kyobo_log("브라우저 종료 완료 | ", stage)
+      }
     })
     NULL
   }, interrupt = function(e) e, error = function(e) e)
@@ -1931,6 +1997,14 @@ run <- function(config = CFG, page_factory = chromote_page) {
     cat("수집 중단/오류:", manifest$last_interruption, "\n")
   }
   manifest$run_state <- if (inherits(outcome, "condition")) "INTERRUPTED" else "FINISHED"
+  if (ranks_only) {
+    if (inherits(outcome, "condition")) stop(outcome)
+    if (stage == "snapshot") return(finish("SNAPSHOT"))
+    if (!identical(manifest$ranking_recheck, "PASS")) stop("순위 검증 결과가 없습니다.")
+    return(finish("RANK_READY"))
+  }
+  if (stage == "detail" && !length(ranking)) stop("읽을 수 있는 순위가 없습니다.")
+  if (stage == "detail") checkpoint(sync = TRUE)
   res <- export_results(ranking, details, manifest, errors, config)   # 검증 결과만 manifest에 기록 (엑셀은 다 받았을 때만)
   manifest <- res$manifest
   checkpoint(sync = TRUE)
