@@ -15,7 +15,9 @@
 #      완성된 RDS만 있고 엑셀이 없으면 → 엑셀만 다시 만듦
 #      미완성 RDS가 있으면 → 이어서 수집 (목요일로부터 NEW_WAVE_DAYS일이 지나면 BASE_DATE를 직접 지정해야 함)
 #  - 교보문고가 접근을 막으면 진행 상황을 저장하고 이유를 표시한 뒤 멈춥니다 → 기다리지 말고 2번을 실행하세요.
-#  - 순위 검증 결과(COMPLETE/PARTIAL)는 마지막 출력과 진행 상태 RDS(manifest의 ranking_status)에 남습니다.
+#  - 순위 검증 결과(COMPLETE/UNCONFIRMED/PARTIAL)는 마지막 출력과 진행 상태 RDS(manifest의 ranking_status)에 남습니다.
+#  - 재검증 지연만 발생한 경우 최초 목록이 온전하면 상세 수집을 계속합니다.
+#    미확인 페이지는 RDS와 엑셀, 패널에 표시합니다. 실제 불일치나 접근 제한 시 중단합니다.
 #  - 드라이브 저장에 실패하면 '완료'로 표시하지 않고, 내 컴퓨터 사본(LOCAL_DIR)과 오류 기록을 남깁니다.
 #  - 필요한 것: 크롬(없으면 엣지). R 패키지는 없으면 자동 설치. 처음 한 번 크롬에서 구글 로그인(GOOGLE_EMAIL 계정, 'Google Drive' 항목 체크).
 #  - 엑셀에는 data 시트(정제·통합 원자료) 하나만 저장합니다. 목록·상세 출처별 원자료, 순위 검증 결과,
@@ -23,14 +25,15 @@
 # =============================================================
 
 # 0. 패키지 ----------------------------------------------------
-pkgs <- c("chromote", "xml2", "jsonlite", "writexl", "readxl", "dplyr", "googledrive", "httpuv")
-have <- rownames(installed.packages())
-new  <- setdiff(pkgs, have)
-if ("chromote" %in% have && utils::packageVersion("chromote") < "0.4.0")
-  new <- c(new, "chromote")   # 오래된 chromote는 최신 크롬(화면 없는 모드)과 맞지 않아 새로 설치
-if (length(new)) install.packages(unique(new))
+pkgs <- c("chromote", "xml2", "jsonlite", "writexl", "readxl", "dplyr", "googledrive", "httpuv", "processx")
+new <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (!"chromote" %in% new && utils::packageVersion("chromote") < "0.4.0") new <- c(new, "chromote")
+if (length(new)) {
+  if (isTRUE(getOption("kyobo.no_autorun"))) stop("필요한 패키지: ", paste(new, collapse = ", "))
+  install.packages(unique(new))
+}
 
-VERSION <- "2026.12.24.1-R"   # 파이썬판 2026.11.26.1 을 옮긴 R판 (구글 드라이브·목요일 기준일판, 엑셀은 data 시트만)
+VERSION <- "2026.12.24.2-R"   # 파이썬판 2026.11.26.1 을 옮긴 R판 (구글 드라이브·목요일 기준일판, 엑셀은 data 시트만)
 
 # 1. 설정 ------------------------------------------------------
 # ★ 구글 드라이브 (1·2·3번 코드 모두 같게)
@@ -48,7 +51,18 @@ LOCAL_DIR        <- file.path(if (nzchar(Sys.getenv("USERPROFILE"))) Sys.getenv(
 BASE_DATE     <- "auto"
 NEW_WAVE_DAYS <- 5
 
+# source() 또는 Rscript 실행 시 같은 버전의 파일을 재검증 전용 R 세션에서 읽습니다.
+kyobo_script <- function() {
+  sources <- unlist(lapply(sys.frames(), function(f) f[["ofile"]]), use.names = FALSE)
+  arg <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+  candidates <- c(rev(sources), sub("^--file=", "", arg), "1_kyobo_top100_collecting.R")
+  matches <- candidates[basename(candidates) == "1_kyobo_top100_collecting.R" & file.exists(candidates)]
+  if (length(matches)) normalizePath(matches[1L], winslash = "/") else NULL
+}
+
 CFG <- list(
+  recheck_script   = kyobo_script(),
+  recheck_seconds  = 60,     # 재검증 한 페이지의 시도당 최대 대기 시간(초)
   top_n            = 100,    # 1~100위 (처음 시험 삼아 돌릴 때는 20 → 파일 이름도 kyobo_top20_… 으로 따로 저장)
   collect_details  = TRUE,   # 책 상세정보까지 받기
   delay_seconds    = 2.5,    # 요청 사이 쉬는 시간(초). 1.5 이상
@@ -1265,17 +1279,21 @@ write_gz <- function(path, text) {
 export_results <- function(ranking, details, manifest, errors, config, xlsx = NULL) {
   records <- merge_records(ranking, details)
   validation <- validate_snapshot(ranking, config$top_n)
-  ranking_ok <- isTRUE(validation$complete) && identical(manifest[["ranking_recheck"]], "PASS")
+  state <- manifest[["ranking_recheck"]] %||% "NOT_DONE"
+  status <- if (isTRUE(validation$complete) && identical(state, "PASS")) "COMPLETE" else
+    if (identical(state, "UNCONFIRMED") && ranking_ready(ranking, manifest, config)) "UNCONFIRMED" else "PARTIAL"
   ok_count <- sum(vapply(details, function(d) identical(d[["detail_status"]], "ok"), logical(1)))
   st <- vapply(records, function(r) if (is.null(r[["detail_status"]])) "None" else py_str(r[["detail_status"]]), "")
   counts <- if (length(st)) { u <- unique(st); setNames(lapply(u, function(s) sum(st == s)), u) } else EMPTY_DICT
   manifest <- set_field(manifest, "last_saved_at", now_kst())
   manifest <- set_field(manifest, "validation", validation)
-  manifest <- set_field(manifest, "ranking_status", if (ranking_ok) "COMPLETE" else "PARTIAL")
+  manifest <- set_field(manifest, "ranking_status", status)
   manifest <- set_field(manifest, "details_ok", ok_count)
   manifest <- set_field(manifest, "details_target", length(ranking))
   manifest <- set_field(manifest, "detail_status_counts", counts)
   df <- records_to_df(records)
+  df$ranking_recheck <- rep(state, nrow(df))
+  df$ranking_unconfirmed_pages <- rep(unconfirmed_pages(manifest), nrow(df))
   leading <- c("platform", "country", "code", "currency", "ranking_date", "rank", "product_id", "isbn13_final",
                "title_final", "contributors", "publisher_final", "publication_date", "price_value",
                "rating_10", "rating_5_rescaled", "list_review_count_purchase", "category_path", "description")
@@ -1580,6 +1598,8 @@ load_ranking_page <- function(page, n, config, out, phase = "list") {
           }, error = function(e) { if (is_stop_condition(e)) stop(e); last_error <<- e; NULL })
           if (is.null(rows)) next
           dump_json(raw_file("api"), c(item, list(fetched_at = stamp)))
+          # 재검증은 API에서 검증한 순위, 상품번호, 기준일만 대조합니다.
+          if (phase == "recheck") return(rows)
           # DOM 글자와 표시값도 상품 ID로 연결하여 보존 (원 API 값은 덮어쓰지 않음)
           snap <- tryCatch({
             want <- vapply(rows, function(r) r[["product_id"]], "")
@@ -1629,10 +1649,16 @@ load_ranking_page <- function(page, n, config, out, phase = "list") {
         check_access(page)
         Sys.sleep(0.6)
       }
+      if (phase == "recheck" && is.null(found) && is.null(last_error))
+        stop(py_error("KyoboPageTimeout", "목록 데이터 응답 시간 초과"))
       if (is.null(found)) stop(py_error("ValueError", if (!is.null(last_error)) conditionMessage(last_error) else "목록 데이터를 확인하지 못했습니다."))
       found
     }, error = function(e) { if (is_stop_condition(e)) stop(e); e })
     if (!inherits(res, "condition")) return(res)
+    if (phase == "recheck" && (inherits(res, "KyoboPageTimeout") ||
+        grepl("^(페이지 로딩 시간 초과|Promise timed out|Chromote: timed out|Timed out waiting for )",
+              conditionMessage(res), ignore.case = TRUE)))
+      stop(py_error("KyoboPageTimeout", "목록 재확인 대기 시간 초과"))
     last_error <- res
     if (attempt < config$attempts) Sys.sleep(config$delay_seconds * 2)
   }
@@ -1700,10 +1726,35 @@ read_state <- function(path, config) {
   s$previous_partial <- s$previous_partial %||% list()
   s
 }
-# 순위(목록) 확보 완료: 1~top_n위 검증 통과 + 재확인 통과(설정으로 재확인을 끈 경우 SKIPPED)
-ranking_ready <- function(ranking, manifest, config)
-  isTRUE(validate_snapshot(ranking, config$top_n)$complete) &&
-    (manifest[["ranking_recheck"]] %||% "") %in% c("PASS", "SKIPPED")
+# 실제 불일치와 시간 초과를 구분합니다. 모든 페이지의 기록이 있어야 보류 상태로 이어받습니다.
+unconfirmed_pages <- function(manifest) {
+  pages <- which(manifest[["recheck_pages"]] == "TIMEOUT")
+  if (length(pages)) paste(pages, collapse = ",") else "NONE"
+}
+
+validate_initial_pages <- function(rows, m, config) {
+  if (!isTRUE(validate_snapshot(rows, config$top_n)$complete) ||
+      !identical(m$ranking_date, rows[[1L]]$ranking_date) ||
+      !identical(as.character(m$scrape_date), m$base_date))
+    stop("최초 순위의 누락, 중복 또는 기준일을 확인하세요.")
+  for (n in seq_len(ceiling(config$top_n / config$per_page))) {
+    chunk <- Filter(function(r) ceiling(r$rank / config$per_page) == n, rows)
+    validate_ranking_page(chunk, n, config$per_page)
+  }
+  TRUE
+}
+
+ranking_ready <- function(ranking, manifest, config) {
+  if (!isTRUE(validate_snapshot(ranking, config$top_n)$complete)) return(FALSE)
+  state <- manifest[["ranking_recheck"]] %||% ""
+  if (identical(state, "PASS")) return(TRUE)
+  if (identical(state, "SKIPPED")) return(!isTRUE(config$verify_all_pages))
+  flags <- manifest[["recheck_pages"]]
+  identical(state, "UNCONFIRMED") && identical(manifest$ranking_status, "UNCONFIRMED") &&
+    is.character(flags) && length(flags) == ceiling(config$top_n / config$per_page) &&
+    all(flags %in% c("MATCH", "TIMEOUT")) && any(flags == "TIMEOUT") &&
+    validate_initial_pages(ranking, manifest, config)
+}
 # 이 책의 상세정보는 끝났는지: 정상 / 로그인 필요 / (상세 받지 않음 설정) / max_detail_tries번 받아 봐도 불완전(failed·partial)
 #  (차단으로 못 받은 것은 횟수에 넣지 않음)
 detail_done <- function(d, tries, config) {
@@ -1750,7 +1801,69 @@ kyobo_log <- function(...) {
   flush(stdout())
 }
 
-# 검증 전의 100건은 복구 가능한 사본이다. 재검증을 통과해야 상세 수집과 패널 반영을 허용한다.
+# 하위 R 프로세스에서는 드라이브에 접근하지 않습니다.
+# 브라우저 종료 시 지연되더라도 먼저 받은 결과 또는 오류를 잃지 않도록 기록합니다.
+recheck_worker <- function(input) {
+  req <- readRDS(input)
+  stopifnot(identical(req$version, VERSION))
+  page <- chromote_page(req$config)
+  on.exit(try(page$close(), silent = TRUE), add = TRUE)
+  if (!file.create(req$started)) stop("재검증 시작을 기록하지 못했습니다.")
+  answer <- tryCatch({
+    rows <- load_ranking_page(page, req$n, req$config, req$out, phase = "recheck")
+    list(rows = rows)
+  }, error = function(e) list(kind = class(e)[1L], message = conditionMessage(e)))
+  saveRDS(answer, req$result)
+}
+
+isolated_page <- function(n, config, out) {
+  dir <- tempfile("kyobo-verify-")
+  if (!dir.create(dir, mode = "0700")) stop("재검증 임시 폴더 생성 실패")
+  on.exit(unlink(dir, recursive = TRUE), add = TRUE)
+  input <- file.path(dir, "request.rds")
+  result <- file.path(dir, "page.rds")
+  started <- file.path(dir, "started")
+  saveRDS(list(config = config, n = n, out = out, started = started,
+               result = result, version = VERSION), input)
+  expr <- paste("options(kyobo.no_autorun=TRUE); a <- commandArgs(TRUE);",
+                "source(a[1L], encoding='UTF-8'); recheck_worker(a[2L])")
+  child <- processx::run(file.path(R.home("bin"), "Rscript"),
+                         c("--vanilla", "-e", expr, config$recheck_script, input),
+                         timeout = config$recheck_seconds, cleanup_tree = TRUE,
+                         error_on_status = FALSE, windows_hide_window = TRUE)
+  if (file.exists(result)) {
+    a <- readRDS(result)
+    if (!is.null(a$kind)) stop(py_error(a$kind, a$message))
+    if (!is.list(a$rows) || !length(a$rows)) stop("재검증 응답이 올바르지 않습니다.")
+    return(a$rows)
+  }
+  if (isTRUE(child$timeout) && file.exists(started))
+    stop(py_error("KyoboPageTimeout", "페이지 요청 시간 초과"))
+  stop(sprintf("재검증 %d페이지 실행 실패 (R/Chrome 시작 또는 비정상 종료, 상태 %s)",
+               n, child$status))
+}
+
+recheck_page <- function(page, n, config, out, isolated, live) {
+  config$attempts <- 1L  # 재시도는 여기서 한 번만 수행합니다.
+  for (attempt in 1:2) {
+    if (!live()) stop(py_error("DayOver", "순위 재검증 가능 시간 경과"))
+    kyobo_log("재검증 ", n, "페이지 시작 | 시도 ", attempt, "/2")
+    rows <- tryCatch({
+      if (isolated) isolated_page(n, config, out)
+      else load_ranking_page(page, n, config, out, phase = "recheck")
+    }, KyoboPageTimeout = function(e) e)
+    if (!live()) stop(py_error("DayOver", "목요일 자정 이후 응답을 사용하지 않습니다."))
+    if (!inherits(rows, "KyoboPageTimeout")) {
+      validate_ranking_page(rows, n, config$per_page)
+      return(rows)
+    }
+    kyobo_log("재검증 ", n, "페이지 시간 초과 | 시도 ", attempt, "/2")
+    if (attempt == 1L) Sys.sleep(config$delay_seconds * 2)
+  }
+  NULL
+}
+
+# 순위, 상품번호, 교보 기준일을 모두 비교합니다.
 rank_signature <- function(rows) {
   unname(vapply(rows, function(r) paste(py_str(r[["rank"]]), r[["product_id"]], r[["ranking_date"]]), ""))
 }
@@ -1854,8 +1967,10 @@ run <- function(config = CFG, page_factory = chromote_page) {
   # (5) 순위(목록)는 기준일(목) 당일에만 받음
   live <- function() live_ok(base)
   rank_ok <- ranking_ready(ranking, manifest, config)
+  if (!rank_ok && identical(manifest$ranking_recheck, "UNCONFIRMED"))
+    stop("보류된 순위의 검증 기록이 불완전합니다. 원본을 보존합니다.")
   if (rank_ok && ranks_only) {
-    kyobo_log("검증 완료된 기존 순위를 유지합니다.")
+    kyobo_log("기존 순위를 유지합니다 | 재검증 ", manifest$ranking_recheck)
     return(finish("RANK_READY"))
   }
   if (!rank_ok && stage == "detail") stop("순위 미확정. 상세 수집을 중지합니다.")
@@ -1883,6 +1998,7 @@ run <- function(config = CFG, page_factory = chromote_page) {
     ranking <- list(); details <- EMPTY_DICT; tries <- list()
     manifest$ranking_recheck <- "NOT_DONE"
     manifest$ranking_frozen_at <- NULL
+    manifest$recheck_pages <- NULL
     manifest$ranking_status <- "PARTIAL"
     manifest$ranking_restarted_at <- now_kst()
     cat("저장된 순위(목록)가 미완성이어서 오늘 순위를 처음부터 다시 받습니다 (이전 것은 RDS에 보관).\n")
@@ -1898,8 +2014,12 @@ run <- function(config = CFG, page_factory = chromote_page) {
   page <- NULL; since_sync <- 0
   outcome <- tryCatch({
     tryCatch({
-      kyobo_log("브라우저 시작 | ", stage)
-      page <- page_factory(config)
+      # Actions의 재검증은 페이지마다 단독 프로세스를 사용합니다.
+      isolated <- identical(page_factory, chromote_page) && !is.null(config$recheck_script)
+      if (stage != "verify" || !isolated) {
+        kyobo_log("브라우저 시작 | ", stage)
+        page <- page_factory(config)
+      }
       if (!length(ranking)) {
         manifest$ranking_status <- "PARTIAL"
         manifest$ranking_recheck <- "NOT_DONE"
@@ -1926,25 +2046,35 @@ run <- function(config = CFG, page_factory = chromote_page) {
         kyobo_log("최초 순위 1~", config$top_n, "위와 상품 ID, 순위 기준일 검사 통과")
         if (stage != "snapshot") {
           if (isTRUE(config$verify_all_pages)) {
-            # Actions의 verify 단계는 새 R 세션과 새 브라우저에서 드라이브 사본과 대조한다.
-            for (n in seq_len(ceiling(config$top_n/config$per_page))) {
-              if (!live()) stop(py_error("DayOver", "기준일(목) 자정이 지나 순위를 더 받을 수 없습니다."))
-              kyobo_log("재검증 ", n, "페이지 시작")
-              after <- load_ranking_page(page, n, config, out, phase = "recheck")
-              if (!live()) stop(py_error("DayOver", "목요일 자정 이후 응답을 사용하지 않습니다."))
-              before <- Filter(function(r) ceiling(r[["rank"]]/config$per_page) == n, ranking)
-              by_rank <- function(x) x[order(vapply(x, function(r) as.numeric(r[["rank"]]), 0))]
-              if (!identical(rank_signature(by_rank(after)), rank_signature(by_rank(before)))) {
+            validate_initial_pages(ranking, manifest, config)
+            manifest$recheck_pages <- rep("PENDING", ceiling(config$top_n / config$per_page))
+            by_rank <- function(x) x[order(vapply(x, function(r) as.numeric(r[["rank"]]), 0))]
+            for (n in seq_along(manifest$recheck_pages)) {
+              after <- recheck_page(page, n, config, out, isolated, live)
+              before <- Filter(function(r) ceiling(r[["rank"]] / config$per_page) == n, ranking)
+              if (is.null(after)) {
+                manifest$recheck_pages[n] <- "TIMEOUT"
+                kyobo_log("재검증 ", n, "페이지 미확인 | 최초 자료 보존")
+              } else if (!identical(rank_signature(by_rank(after)), rank_signature(by_rank(before)))) {
+                manifest$recheck_pages[n] <- "MISMATCH"
                 manifest$ranking_recheck <- "MISMATCH"
                 manifest$ranking_status <- "PARTIAL"
                 checkpoint(sync = TRUE)
                 stop(py_error("ValueError", sprintf("%d페이지 순위 변경. 최초 자료를 미확정으로 보존했습니다.", n)))
+              } else {
+                manifest$recheck_pages[n] <- "MATCH"
+                kyobo_log("재검증 ", n, "페이지 일치")
               }
-              kyobo_log("재검증 ", n, "페이지 일치")
               Sys.sleep(config$delay_seconds)
             }
-            manifest$ranking_recheck <- "PASS"
-            manifest$ranking_status <- "COMPLETE"
+            if (any(manifest$recheck_pages == "TIMEOUT")) {
+              manifest$ranking_recheck <- "UNCONFIRMED"
+              manifest$ranking_status <- "UNCONFIRMED"
+              kyobo_log("최초 순위 사용 | 재검증 미확인 페이지 ", unconfirmed_pages(manifest))
+            } else {
+              manifest$ranking_recheck <- "PASS"
+              manifest$ranking_status <- "COMPLETE"
+            }
           } else {
             manifest$ranking_recheck <- "SKIPPED"
           }
@@ -2000,7 +2130,7 @@ run <- function(config = CFG, page_factory = chromote_page) {
   if (ranks_only) {
     if (inherits(outcome, "condition")) stop(outcome)
     if (stage == "snapshot") return(finish("SNAPSHOT"))
-    if (!identical(manifest$ranking_recheck, "PASS")) stop("순위 검증 결과가 없습니다.")
+    if (!ranking_ready(ranking, manifest, config)) stop("순위 검증 결과가 없습니다.")
     return(finish("RANK_READY"))
   }
   if (stage == "detail" && !length(ranking)) stop("읽을 수 있는 순위가 없습니다.")
@@ -2011,7 +2141,9 @@ run <- function(config = CFG, page_factory = chromote_page) {
   left <- details_left(ranking, details, tries, config)
   cat(sprintf("순위 %s %d/%d | 상세 정상 %d/%d | 남은 상세 %d\n", manifest$ranking_status, length(ranking), as.integer(config$top_n),
               as.integer(manifest$details_ok), length(ranking), left))
-  if (!identical(manifest$ranking_status, "COMPLETE"))
+  if (identical(manifest$ranking_status, "UNCONFIRMED"))
+    cat("※ 재검증 시간 초과. 미확인 페이지:", unconfirmed_pages(manifest), "· 최초 순위 유지\n")
+  else if (!identical(manifest$ranking_status, "COMPLETE"))
     cat("※ 순위 PARTIAL: 목록 누락/변경/재확인 생략 상태입니다. 연구용 완성자료로 바로 쓰지 마세요.\n")
   result$data <- res$data
   done <- complete_now()
