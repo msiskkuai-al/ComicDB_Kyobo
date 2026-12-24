@@ -1,4 +1,5 @@
 name: Kyobo Weekly
+run-name: Kyobo Weekly · ${{ github.event_name == 'schedule' && 'collect' || inputs.mode }}
 
 # 한국시간 매주 목요일 오전 9시에 한 번 예약합니다.
 # 수동 실행은 check(읽기 전용 연결 점검) 또는 collect(실제 수집 및 이어받기)입니다.
@@ -21,16 +22,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: kyobo-comic-db-drive
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'check' && 'kyobo-comic-db-check' || 'kyobo-comic-db-drive' }}
   cancel-in-progress: false
 
 jobs:
   kyobo:
-    if: github.ref_name == github.event.repository.default_branch
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
       TZ: Asia/Seoul
+      MODE: ${{ github.event_name == 'schedule' && 'collect' || inputs.mode }}
 
     steps:
       - name: 교보문고 수집 코드 가져오기
@@ -39,12 +41,14 @@ jobs:
           persist-credentials: false
 
       - name: R 설치
+        timeout-minutes: 5
         uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
         with:
           r-version: '4.5.3'
           use-public-rspm: true
 
       - name: 파일과 Chrome 확인 및 시스템 라이브러리 설치
+        timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail
@@ -56,64 +60,103 @@ jobs:
           sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev libxml2-dev libicu-dev
 
       - name: R 패키지 설치
+        timeout-minutes: 8
         shell: Rscript {0}
         run: |
           pkgs <- c("chromote", "xml2", "jsonlite", "writexl", "readxl", "dplyr",
-                    "googledrive", "httpuv", "gargle", "openssl", "promises")
+                    "googledrive", "httpuv", "gargle", "openssl", "promises", "httr")
           install.packages(pkgs, Ncpus = 2L)
           missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
           if (length(missing)) stop("R 패키지 설치 실패 - ", paste(missing, collapse = ", "))
 
-      - name: 구글 드라이브 연결 및 교보문고 수집
+      - name: 임시 폴더에서 순위 저장과 재검증 시험
+        timeout-minutes: 3
         shell: Rscript {0}
-        env:
-          GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
-          MANUAL_MODE: ${{ inputs.mode }}
         run: |
-          # 이전에 안내한 RStudio 방식으로 만든 저장소 Secret만 사용합니다.
+          options(kyobo.no_autorun = TRUE, kyobo.strict_drive = TRUE)
+          source("1_kyobo_top100_collecting.R", encoding = "UTF-8")
+          stopifnot(identical(VERSION, "2026.12.24.1-R"))
+          # 네트워크와 인증 정보 없이 임시 폴더 두 곳에서만 시험합니다.
+          DRIVE_LOCAL_PATH <- tempfile("fake-drive-")
+          dir.create(DRIVE_LOCAL_PATH)
+          kst_today <- function() as.Date("2026-01-01")
+          today_kst <- function() format(kst_today())
+          Sys.sleep <- function(...) invisible(NULL)
+          page_stub <- function(config) list(close = function() NULL)
+          recorded <- integer()
+          put <- remote_upload
+          remote_upload <- function(src, rel, name, id = NULL) {
+            recorded <<- c(recorded, length(readRDS(src)$ranking))
+            put(src, rel, name, id)
+          }
+          fail_test <- FALSE
+          load_ranking_page <- function(page, n, config, out, phase = "list") {
+            if (phase == "recheck" && n == 3L && fail_test) stop("test-recheck")
+            lapply(seq_len(20L) + (n-1L)*20L, function(i)
+              list(rank = i, product_id = sprintf("S%012d",i), ranking_date = "2025-12-31"))
+          }
+          attempt <- function(stage) {
+            LOCAL_DIR <<- tempfile("fake-runner-")
+            run(modifyList(CFG, list(stage = stage)), page_factory = page_stub)
+          }
+          stopifnot(attempt("snapshot")$status == "SNAPSHOT",
+                    identical(recorded, seq(20L, 100L, 20L)))
+          f <- file.path(DRIVE_LOCAL_PATH, REL$kyobo_rds, "kyobo_top100_260101.rds")
+          digest <- md5_of(f)
+          fail_test <- TRUE
+          quiet_test <- capture.output(err <- tryCatch(attempt("verify"), error = conditionMessage))
+          stopifnot(identical(err,"test-recheck"), identical(md5_of(f), digest),
+                    readRDS(f)$manifest$ranking_recheck == "NOT_DONE")
+          fail_test <- FALSE
+          stopifnot(attempt("verify")$status == "RANK_READY",
+                    readRDS(f)$manifest$ranking_recheck == "PASS")
+          cat("모의 시험 통과 | 각 페이지 저장, 재검증 중단 시 보존, 재검증 이어받기\n")
+
+      - name: 단계별 실행 준비
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/kyobo-stage.R" <<'KYOBOR'
+          stage <- commandArgs(TRUE)[1L]
+          mode <- Sys.getenv("MODE")
+          scheduled <- identical(Sys.getenv("GITHUB_EVENT_NAME"), "schedule")
+          stopifnot(stage %in% c("check","snapshot","verify","detail"),
+                    mode %in% c("check","collect"), !scheduled || mode == "collect",
+                    identical(stage == "check", mode == "check"))
+          options(kyobo.no_autorun = TRUE, googledrive_quiet = TRUE,
+                  kyobo.strict_drive = TRUE, gargle_oauth_cache = FALSE, timeout = 90)
+          httr::set_config(httr::timeout(90))
           secret <- Sys.getenv("GOOGLE_DRIVE_TOKEN")
           Sys.unsetenv("GOOGLE_DRIVE_TOKEN")
-          if (!nzchar(secret)) stop("Settings에서 GOOGLE_DRIVE_TOKEN을 먼저 등록하세요.")
-          scheduled <- identical(Sys.getenv("GITHUB_EVENT_NAME"), "schedule")
-          mode <- if (scheduled) "collect" else Sys.getenv("MANUAL_MODE")
-          stopifnot(mode %in% c("check", "collect"))
-
-          options(kyobo.no_autorun = TRUE, googledrive_quiet = TRUE,
-                  gargle_oauth_client_type = "installed")
+          if (!nzchar(secret)) stop("GOOGLE_DRIVE_TOKEN이 등록되지 않았습니다.")
           source("1_kyobo_top100_collecting.R", encoding = "UTF-8")
-          stopifnot(identical(BASE_DATE, "auto"), is.null(DRIVE_LOCAL_PATH),
-                    identical(REL$kyobo_rds, "kyobo/kyobo_rds"),
-                    identical(REL$kyobo_raw, "kyobo/kyobo_rawdata"),
-                    CFG$top_n == 100, isTRUE(CFG$verify_all_pages), isTRUE(CFG$collect_details))
-          if (scheduled && wday_num(kst_today()) != 4L)
-            stop("한국시간 목요일이 지나 예약 수집을 중단합니다.")
-          if (identical(Sys.getenv("GITHUB_ACTIONS"), "true")) {
-            cat("::add-mask::", GOOGLE_EMAIL, "\n", sep = "")
-            cat("::add-mask::", DRIVE_FOLDER_ID, "\n", sep = "")
+          stopifnot(identical(VERSION,"2026.12.24.1-R"), identical(BASE_DATE,"auto"),
+                    is.null(DRIVE_LOCAL_PATH), CFG$top_n == 100, CFG$per_page == 20,
+                    isTRUE(CFG$verify_all_pages), isTRUE(CFG$collect_details),
+                    identical(REL$kyobo_rds,"kyobo/kyobo_rds"), identical(REL$kyobo_raw,"kyobo/kyobo_rawdata"))
+          if (scheduled && wday_num(kst_today()) != 4L) stop("한국시간 목요일이 지났습니다.")
+          LOCAL_DIR <- tempfile("kyobo-stage-")
+          dir.create(LOCAL_DIR, mode = "0700")
+          cat("::add-mask::", GOOGLE_EMAIL, "\n::add-mask::", DRIVE_FOLDER_ID, "\n", sep = "")
+          note <- function(...) {
+            s <- paste0(...)
+            kyobo_log(s)
+            cat(s, "\n\n", file = Sys.getenv("GITHUB_STEP_SUMMARY"), append = TRUE)
           }
+          kyobo_log("단계 시작 | ",stage)
+          tryCatch({
+            token <- unserialize(memDecompress(openssl::base64_decode(secret), "gzip"))
+            rm(secret)
+            stopifnot(inherits(token,"Gargle2.0"),
+                      identical(tolower(token$email),tolower(trimws(GOOGLE_EMAIL))),
+                      isTRUE(nzchar(token$credentials$refresh_token, keepNA = TRUE)))
+            token$cache_path <- NULL
+            googledrive::drive_auth(token = token)
+            rm(token)
+            root <- googledrive::drive_get(id = googledrive::as_id(DRIVE_FOLDER_ID))
+            stopifnot(nrow(root)==1L,root$name[[1L]]=="Comic_DB")
+          },error=function(e) stop("공용 계정 인증과 Comic_DB 접근 권한을 확인하세요."))
 
-          # GitHub가 매번 새로 제공하는 임시 환경에 V3용 인증 캐시를 복원합니다.
-          library(googledrive)
-          library(gargle)
-          token <- tryCatch(unserialize(memDecompress(openssl::base64_decode(secret), "gzip")),
-                            error = function(e) stop("GOOGLE_DRIVE_TOKEN의 형식을 확인하세요."))
-          rm(secret)
-          if (!inherits(token, "Gargle2.0") ||
-              !identical(tolower(token$email), tolower(trimws(GOOGLE_EMAIL))) ||
-              !isTRUE(nzchar(token$credentials$refresh_token, keepNA = TRUE)))
-            stop("V3에 지정한 구글 계정으로 갱신 가능한 토큰을 다시 등록하세요.")
-          token$cache_path <- NULL
-          cache <- tempfile("kyobo-auth-")
-          dir.create(cache, mode = "0700")
-          options(gargle_oauth_cache = cache)
-          saveRDS(token, file.path(cache, token$hash()))
-          rm(token)
-          tryCatch(drive_connect(), error = function(e)
-            stop("Drive 인증 실패. 토큰의 유효성, V3 계정과 폴더 권한을 확인하세요."))
-
-          # 기존 폴더만 조회합니다. 시험 폴더와 혼동하거나 동명 폴더에 쓰지 않습니다.
-          root <- googledrive::drive_get(id = DRIVE_FOLDER_ID)
-          stopifnot(nrow(root) == 1L, root$name[[1L]] == "Comic_DB")
           folder <- function(parent, name, writable = FALSE) {
             items <- googledrive::drive_ls(googledrive::as_id(parent), type = "folder")
             i <- which(items$name == name)
@@ -126,34 +169,46 @@ jobs:
           DRV$folders[[REL$kyobo_rds]] <- folder(parent, "kyobo_rds", TRUE)
           DRV$folders[[REL$kyobo_raw]] <- folder(parent, "kyobo_rawdata", TRUE)
 
-          # 이미 있는 패널이 열리지 않을 경우 새 패널로 덮어쓰지 않습니다.
           panel_name <- "kyobo_top100_panel.xlsx"
-          panel_path <- pull(REL$kyobo_raw, panel_name)
-          if (!is.null(panel_path)) {
-            old <- read_sheet(panel_path, "panel")
-            if (!"base_date" %in% names(old)) stop("기존 패널에 base_date 열이 없습니다.")
+          if (stage %in% c("check","detail")) {
+            p <- pull(REL$kyobo_raw, panel_name)
+            if (!is.null(p) && !"base_date" %in% names(read_sheet(p,"panel")))
+              stop("기존 패널 구조를 확인하세요. 덮어쓰지 않습니다.")
           }
-          cat("Comic_DB/kyobo 연결 및 두 폴더의 파일 추가 권한 확인 완료\n")
-          if (mode == "check") {
-            cat("연결 점검 완료. 수집하거나 드라이브 파일을 변경하지 않았습니다.\n")
-            quit(save = "no", status = 0)
+          if (stage == "check") {
+            note("읽기 전용 점검 통과 · 공용 계정, RDS와 엑셀 폴더 권한, 패널 조회 및 모의 저장 시험")
+            note("실제 교보문고 수집이나 드라이브 쓰기를 실행하지 않았습니다.")
+            quit(save="no", status=0)
           }
 
-          # V3의 목요일 순위, RDS 이어받기, 주차별 엑셀과 누적 패널 저장 규칙을 사용합니다.
+          CFG$drive_connected <- TRUE
+          CFG$stage <- stage
           result <- run(CFG)
-          if (!isTRUE(result$drive_ok)) stop("Drive 저장 실패. 해당 주차의 파일을 확인하세요.")
-          if (!isTRUE(result$status %in% c("DONE", "COMPLETE", "EXCEL_ONLY")))
-            stop("수집 미완료 - ", result$status, ". 순위 미확보 시 목요일 안에 collect로 재실행하세요.")
-
-          # Drive에서 대상 주차의 결과를 다시 확인합니다. 패널 갱신 누락도 실패로 표시합니다.
+          if (!isTRUE(result$drive_ok)) stop("드라이브 동기화에 실패했습니다.")
           day <- result$base_date
           stem <- output_stem(CFG, as.Date(day))
+          # 새 로컬 폴더에서 원격 RDS를 다시 받아 데이터와 체크섬을 검증합니다.
+          LOCAL_DIR <- tempfile("kyobo-confirm-")
+          dir.create(LOCAL_DIR, mode="0700")
           rds <- pull(REL$kyobo_rds, paste0(stem, ".rds"))
-          if (is.null(rds)) stop("해당 주차의 RDS가 없습니다.")
+          if (is.null(rds)) stop("대상 주차의 드라이브 RDS가 없습니다.")
           saved <- read_state(rds, CFG)
-          if (!identical(saved$manifest$base_date, day) ||
-              !ranking_ready(saved$ranking, saved$manifest, CFG))
-            stop("RDS의 순위 또는 기준일 검증 실패")
+          stopifnot(identical(saved$manifest$base_date,day),
+                    isTRUE(validate_snapshot(saved$ranking,CFG$top_n)$complete))
+          if (stage == "snapshot") {
+            stopifnot(result$status %in% c("SNAPSHOT","RANK_READY","DONE"),
+                      saved$manifest$ranking_recheck %in% c("NOT_DONE","PASS"))
+            note(day, " · 순위 100건 드라이브 재확인 · 재검증 상태 ",saved$manifest$ranking_recheck)
+            quit(save="no",status=0)
+          }
+          if (!identical(saved$manifest$ranking_recheck,"PASS")) stop("순위 재검증 미완료")
+          if (stage == "verify") {
+            stopifnot(result$status %in% c("RANK_READY","DONE"))
+            note(day, " · 순위 1~100위와 상품 ID, 순위 기준일 재검증 통과 · RDS 확인 완료")
+            quit(save="no",status=0)
+          }
+          if (!isTRUE(result$status %in% c("DONE","COMPLETE","EXCEL_ONLY")))
+            stop("상세 수집 미완료. 저장된 순위를 유지하고 collect로 이어받을 수 있습니다.")
           if (!excel_complete(paste0(stem, ".xlsx"), CFG)) stop("주차별 엑셀 검증 실패")
           panel_path <- pull(REL$kyobo_raw, panel_name)
           if (is.null(panel_path)) stop("누적 패널이 없습니다.")
@@ -167,6 +222,70 @@ jobs:
           ok <- sum(vapply(saved$details, function(d) identical(d$detail_status, "ok"), logical(1)))
           if (ok < CFG$top_n) cat("::warning::일부 상품의 상세정보가 불완전합니다. 날짜별 엑셀의 data 시트에서 detail_status 열을 확인하세요.\n")
           msg <- sprintf("교보문고 %s | 순위 100건 | 상세 정상 %d건 | 드라이브 RDS, 주차 엑셀, 누적 패널 확인 완료", day, ok)
-          cat(msg, "\n")
-          if (nzchar(Sys.getenv("GITHUB_STEP_SUMMARY")))
-            writeLines(msg, Sys.getenv("GITHUB_STEP_SUMMARY"))
+          note(msg)
+          KYOBOR
+
+      - name: 구글 드라이브 읽기 전용 점검
+        id: check
+        if: env.MODE == 'check'
+        timeout-minutes: 6
+        shell: bash
+        env:
+          GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout -k 20s 5m Rscript --vanilla "$RUNNER_TEMP/kyobo-stage.R" check
+
+      - name: 순위 5페이지 수집 및 매 20권 드라이브 저장
+        id: snapshot
+        if: env.MODE == 'collect'
+        timeout-minutes: 16
+        shell: bash
+        env:
+          GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout -k 20s 15m Rscript --vanilla "$RUNNER_TEMP/kyobo-stage.R" snapshot
+
+      - name: 새 브라우저로 5페이지 재검증 및 순위 확정
+        id: verify
+        if: env.MODE == 'collect'
+        timeout-minutes: 16
+        shell: bash
+        env:
+          GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout -k 20s 15m Rscript --vanilla "$RUNNER_TEMP/kyobo-stage.R" verify
+
+      - name: 확정 순위로 상세정보 수집 및 엑셀과 패널 검증
+        id: detail
+        if: env.MODE == 'collect'
+        timeout-minutes: 89
+        shell: bash
+        env:
+          GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout -k 20s 88m Rscript --vanilla "$RUNNER_TEMP/kyobo-stage.R" detail
+
+      - name: 실패 단계와 보완 방법 기록
+        if: failure() && env.MODE == 'collect'
+        shell: bash
+        env:
+          SNAP: ${{ steps.snapshot.outcome }}
+          VERIFY: ${{ steps.verify.outcome }}
+          DETAIL: ${{ steps.detail.outcome }}
+        run: |
+          if [[ "$VERIFY" == success ]]; then
+            msg="순위는 확정됐습니다. 상세 수집과 엑셀·패널 저장을 확인하세요."
+          elif [[ "$SNAP" == success ]]; then
+            msg="최초 100건 저장을 확인했습니다. 재검증이 끝나지 않았으니 오늘 안에 확인하세요."
+          else
+            msg="순위 저장을 확인하지 못했습니다. 마지막 RDS와 오늘 5페이지를 확인하세요."
+          fi
+          echo "::error::$msg"
+          echo "### 교보문고 수집 점검" >> "$GITHUB_STEP_SUMMARY"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          echo "순위 $SNAP / 재검증 $VERIFY / 상세 $DETAIL" >> "$GITHUB_STEP_SUMMARY"
+# END Kyobo Weekly
