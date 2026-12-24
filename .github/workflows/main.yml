@@ -64,7 +64,7 @@ jobs:
         shell: Rscript {0}
         run: |
           pkgs <- c("chromote", "xml2", "jsonlite", "writexl", "readxl", "dplyr",
-                    "googledrive", "httpuv", "gargle", "openssl", "promises", "httr")
+                    "googledrive", "httpuv", "gargle", "openssl", "promises", "httr", "processx")
           install.packages(pkgs, Ncpus = 2L)
           missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
           if (length(missing)) stop("R 패키지 설치 실패 - ", paste(missing, collapse = ", "))
@@ -75,7 +75,7 @@ jobs:
         run: |
           options(kyobo.no_autorun = TRUE, kyobo.strict_drive = TRUE)
           source("1_kyobo_top100_collecting.R", encoding = "UTF-8")
-          stopifnot(identical(VERSION, "2026.12.24.1-R"))
+          stopifnot(identical(VERSION, "2026.12.24.2-R"))
           # 네트워크와 인증 정보 없이 임시 폴더 두 곳에서만 시험합니다.
           DRIVE_LOCAL_PATH <- tempfile("fake-drive-")
           dir.create(DRIVE_LOCAL_PATH)
@@ -89,9 +89,18 @@ jobs:
             recorded <<- c(recorded, length(readRDS(src)$ranking))
             put(src, rel, name, id)
           }
-          fail_test <- FALSE
+          err_mode <- "error"
+          counts <- integer(5L)
           load_ranking_page <- function(page, n, config, out, phase = "list") {
-            if (phase == "recheck" && n == 3L && fail_test) stop("test-recheck")
+            if (phase == "recheck") {
+              counts[n] <<- counts[n] + 1L
+              if (n == 3L && err_mode == "error") stop("test-recheck")
+              if (n == 4L && err_mode %in% c("timeout", "changed"))
+                stop(py_error("KyoboPageTimeout", "test-timeout"))
+              if (n == 5L && err_mode == "changed")
+                return(rev(lapply(81:100, function(i)
+                  list(rank = i, product_id = sprintf("S%012d",i + 500L), ranking_date = "2025-12-31"))))
+            }
             lapply(seq_len(20L) + (n-1L)*20L, function(i)
               list(rank = i, product_id = sprintf("S%012d",i), ranking_date = "2025-12-31"))
           }
@@ -103,14 +112,42 @@ jobs:
                     identical(recorded, seq(20L, 100L, 20L)))
           f <- file.path(DRIVE_LOCAL_PATH, REL$kyobo_rds, "kyobo_top100_260101.rds")
           digest <- md5_of(f)
-          fail_test <- TRUE
+          original <- readRDS(f)
           quiet_test <- capture.output(err <- tryCatch(attempt("verify"), error = conditionMessage))
           stopifnot(identical(err,"test-recheck"), identical(md5_of(f), digest),
                     readRDS(f)$manifest$ranking_recheck == "NOT_DONE")
-          fail_test <- FALSE
+          err_mode <- "changed"
+          quiet <- capture.output(changed <- tryCatch(attempt("verify"), error = conditionMessage))
+          stopifnot(is.character(changed), readRDS(f)$manifest$ranking_recheck == "MISMATCH",
+                    identical(original$ranking, readRDS(f)$ranking))
+          saveRDS(original, f)
+          err_mode <- "timeout"
+          counts <- integer(5L)
+          stopifnot(attempt("verify")$status == "RANK_READY",
+                    identical(counts, c(1L,1L,1L,2L,1L)))
+          partial <- readRDS(f)
+          stopifnot(identical(original$ranking,partial$ranking),
+                    partial$manifest$ranking_recheck == "UNCONFIRMED",
+                    identical(unconfirmed_pages(partial$manifest), "4"),
+                    ranking_ready(partial$ranking, partial$manifest, CFG),
+                    !ranking_ready(partial$ranking[-1L],partial$manifest,CFG))
+          saveRDS(original, f)
+          err_mode <- "ok"
           stopifnot(attempt("verify")$status == "RANK_READY",
                     readRDS(f)$manifest$ranking_recheck == "PASS")
-          cat("모의 시험 통과 | 각 페이지 저장, 재검증 중단 시 보존, 재검증 이어받기\n")
+          # 실제 하위 R 프로세스를 띄워 시간 초과와 정상 응답을 구분합니다. 외부 요청은 없습니다.
+          stub <- tempfile(fileext = ".R")
+          writeLines(c("recheck_worker <- function(input) {",
+                       "  req <- readRDS(input)",
+                       "  file.create(req$started)",
+                       "  if (req$n == 4L) Sys.sleep(25)",
+                       "  saveRDS(list(rows = list(req$n)),req$result)",
+                       "}"), stub)
+          test_cfg <- modifyList(CFG, list(recheck_script = stub, recheck_seconds = 5))
+          stopifnot(identical(isolated_page(1L, test_cfg, tempdir()), list(1L)),
+                    tryCatch({isolated_page(4L, test_cfg, tempdir()); FALSE},
+                             KyoboPageTimeout = function(e) TRUE))
+          cat("시험 통과 | 중간 저장, 시간 초과 시 나머지 검사, 불일치 시 중단, 하위 프로세스 시간 제한\n")
 
       - name: 단계별 실행 준비
         shell: bash
@@ -130,7 +167,7 @@ jobs:
           Sys.unsetenv("GOOGLE_DRIVE_TOKEN")
           if (!nzchar(secret)) stop("GOOGLE_DRIVE_TOKEN이 등록되지 않았습니다.")
           source("1_kyobo_top100_collecting.R", encoding = "UTF-8")
-          stopifnot(identical(VERSION,"2026.12.24.1-R"), identical(BASE_DATE,"auto"),
+          stopifnot(identical(VERSION,"2026.12.24.2-R"), identical(BASE_DATE,"auto"),
                     is.null(DRIVE_LOCAL_PATH), CFG$top_n == 100, CFG$per_page == 20,
                     isTRUE(CFG$verify_all_pages), isTRUE(CFG$collect_details),
                     identical(REL$kyobo_rds,"kyobo/kyobo_rds"), identical(REL$kyobo_raw,"kyobo/kyobo_rawdata"))
@@ -183,6 +220,8 @@ jobs:
 
           CFG$drive_connected <- TRUE
           CFG$stage <- stage
+          CFG$recheck_script <- normalizePath("1_kyobo_top100_collecting.R", mustWork = TRUE)
+          stopifnot(CFG$recheck_seconds == 60)
           result <- run(CFG)
           if (!isTRUE(result$drive_ok)) stop("드라이브 동기화에 실패했습니다.")
           day <- result$base_date
@@ -197,14 +236,23 @@ jobs:
                     isTRUE(validate_snapshot(saved$ranking,CFG$top_n)$complete))
           if (stage == "snapshot") {
             stopifnot(result$status %in% c("SNAPSHOT","RANK_READY","DONE"),
-                      saved$manifest$ranking_recheck %in% c("NOT_DONE","PASS"))
+                      saved$manifest$ranking_recheck %in% c("NOT_DONE","PASS","UNCONFIRMED"))
             note(day, " · 순위 100건 드라이브 재확인 · 재검증 상태 ",saved$manifest$ranking_recheck)
             quit(save="no",status=0)
           }
-          if (!identical(saved$manifest$ranking_recheck,"PASS")) stop("순위 재검증 미완료")
+          if (!ranking_ready(saved$ranking, saved$manifest, CFG)) stop("순위 무결성 확인 실패")
+          provisional <- identical(saved$manifest$ranking_recheck, "UNCONFIRMED")
+          pages <- unconfirmed_pages(saved$manifest)
           if (stage == "verify") {
             stopifnot(result$status %in% c("RANK_READY","DONE"))
-            note(day, " · 순위 1~100위와 상품 ID, 순위 기준일 재검증 통과 · RDS 확인 완료")
+            if (provisional) {
+              msg <- paste0(day, " · 최초 100건 사용 · 시간 초과로 재검증하지 못한 페이지 ", pages,
+                            " · RDS, 엑셀, 패널에 UNCONFIRMED 표시")
+              cat("::warning::", msg, "\n", sep = "")
+              note(msg)
+            } else {
+              note(day, " · 순위 1~100위와 상품 ID, 순위 기준일 재검증 통과 · RDS 확인 완료")
+            }
             quit(save="no",status=0)
           }
           if (!isTRUE(result$status %in% c("DONE","COMPLETE","EXCEL_ONLY")))
@@ -219,6 +267,16 @@ jobs:
           if (length(ranks) != CFG$top_n || anyNA(ranks) || anyDuplicated(ranks) ||
               !setequal(ranks, seq_len(CFG$top_n)))
             stop("누적 패널에서 해당 목요일 1~100위를 확인할 수 없습니다.")
+          if (provisional) {
+            week <- read_sheet(pull(REL$kyobo_raw, paste0(stem, ".xlsx")), "data")
+            for (df in list(week, panel[which(as.character(panel$base_date) == day), , drop=FALSE])) {
+              stopifnot(nrow(df) == 100L,
+                        all(c("ranking_recheck", "ranking_unconfirmed_pages") %in% names(df)),
+                        all(df$ranking_recheck == "UNCONFIRMED"),
+                        all(as.character(df$ranking_unconfirmed_pages) == pages))
+            }
+            note("주의 · 재검증 미확인 페이지 ", pages, " · 주간 엑셀과 누적 패널 표시 확인")
+          }
           ok <- sum(vapply(saved$details, function(d) identical(d$detail_status, "ok"), logical(1)))
           if (ok < CFG$top_n) cat("::warning::일부 상품의 상세정보가 불완전합니다. 날짜별 엑셀의 data 시트에서 detail_status 열을 확인하세요.\n")
           msg <- sprintf("교보문고 %s | 순위 100건 | 상세 정상 %d건 | 드라이브 RDS, 주차 엑셀, 누적 패널 확인 완료", day, ok)
@@ -247,7 +305,7 @@ jobs:
           set -euo pipefail
           timeout -k 20s 15m Rscript --vanilla "$RUNNER_TEMP/kyobo-stage.R" snapshot
 
-      - name: 새 브라우저로 5페이지 재검증 및 순위 확정
+      - name: 페이지별 순위 재검증 및 시간 초과 기록
         id: verify
         if: env.MODE == 'collect'
         timeout-minutes: 16
@@ -258,7 +316,7 @@ jobs:
           set -euo pipefail
           timeout -k 20s 15m Rscript --vanilla "$RUNNER_TEMP/kyobo-stage.R" verify
 
-      - name: 확정 순위로 상세정보 수집 및 엑셀과 패널 검증
+      - name: 상세정보 수집 및 엑셀과 패널 검증
         id: detail
         if: env.MODE == 'collect'
         timeout-minutes: 89
@@ -278,9 +336,9 @@ jobs:
           DETAIL: ${{ steps.detail.outcome }}
         run: |
           if [[ "$VERIFY" == success ]]; then
-            msg="순위는 확정됐습니다. 상세 수집과 엑셀·패널 저장을 확인하세요."
+            msg="순위 검사 결과와 상세 수집, 엑셀·패널 저장을 확인하세요."
           elif [[ "$SNAP" == success ]]; then
-            msg="최초 100건 저장을 확인했습니다. 재검증이 끝나지 않았으니 오늘 안에 확인하세요."
+            msg="최초 순위 100건이 저장됐습니다. 재검증 오류를 확인하세요."
           else
             msg="순위 저장을 확인하지 못했습니다. 마지막 RDS와 오늘 5페이지를 확인하세요."
           fi
